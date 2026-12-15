@@ -171,6 +171,9 @@
 
             <!-- Top Action Buttons (Single Export Action) -->
             <div class="flex items-center gap-2 shrink-0">
+                <button onclick="startMeetingPresentation()" id="btn-play-presentation" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold text-white bg-slate-900 hover:bg-slate-700 transition-colors shadow-sm">
+                    <i data-lucide="play-circle" class="w-3.5 h-3.5"></i><span>Play Presentasi</span>
+                </button>
                 <button onclick="syncLogsFromSheets(true)" id="btn-sync-sheets" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold text-map-red hover:bg-map-red/5 border border-map-red transition-colors">
                     <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
                     <span>Sync Sheets</span>
@@ -198,6 +201,27 @@
             </div>
         </div>
     </nav>
+
+    <!-- Meeting Presentation Mode -->
+    <section id="meeting-presentation" class="fixed inset-0 z-[100] hidden bg-slate-950 text-white">
+        <div class="absolute inset-0 opacity-30" style="background:radial-gradient(circle at 15% 15%,#2563eb,transparent 38%),radial-gradient(circle at 85% 85%,#dc2626,transparent 40%);"></div>
+        <div class="relative h-full flex flex-col p-5 sm:p-10 lg:p-14">
+            <div class="absolute top-0 left-0 right-0 h-1 bg-white/10"><div id="meeting-progress" class="h-full bg-gradient-to-r from-blue-500 to-red-500" style="width:0%"></div></div>
+            <div class="flex items-center justify-between gap-4 text-xs sm:text-sm text-slate-300">
+                <div class="font-semibold tracking-widest uppercase">Daily Work Journal · Meeting Brief</div>
+                <div class="flex items-center gap-2"><button onclick="exportMeetingPDF()" class="rounded-full border border-white/25 px-4 py-2 hover:bg-white/10">PDF</button><button onclick="closeMeetingPresentation()" class="rounded-full border border-white/25 px-4 py-2 hover:bg-white/10">✕ <span class="hidden sm:inline">Tutup (Esc)</span></button></div>
+            </div>
+            <main id="meeting-slide-content" class="flex-1 flex items-center justify-center py-6 overflow-y-auto"></main>
+            <div class="flex items-center justify-between gap-3 border-t border-white/15 pt-4">
+                <div class="text-xs text-slate-300"><span id="meeting-slide-counter">1 / 1</span><span class="mx-2">·</span><span id="meeting-scope-label">Trainer</span></div>
+                <div class="flex items-center gap-2">
+                    <button onclick="previousMeetingSlide()" class="rounded-full border border-white/25 px-4 py-2 hover:bg-white/10">← <span class="hidden sm:inline">Sebelumnya</span></button>
+                    <button id="meeting-autoplay-btn" onclick="toggleMeetingAutoplay()" class="rounded-full bg-white text-slate-900 px-4 py-2 font-semibold hover:bg-slate-200">▶ Auto</button>
+                    <button onclick="nextMeetingSlide()" class="rounded-full bg-blue-600 px-4 py-2 font-semibold hover:bg-blue-500"><span class="hidden sm:inline">Berikutnya</span> →</button>
+                </div>
+            </div>
+        </div>
+    </section>
 
     <!-- Modal: Export Data Center (Excel, PDF, CSV, TSV) -->
     <div id="export-modal" class="fixed inset-0 bg-black/45 backdrop-blur-sm z-50 hidden items-center justify-center p-4">
@@ -1092,7 +1116,8 @@
 
                         sheetLogs.reverse();
                         allLogs = sheetLogs;
-                        saveLogsToStorage();
+                        // Sinkronisasi tetap lanjut tanpa memunculkan peringatan cache saat loading.
+                        saveLogsToStorage({ silent: true });
                         renderTrainerSelect();
                     }
 
@@ -1125,11 +1150,33 @@
             }
         }
 
-        function saveLogsToStorage() {
-            try {
-                localStorage.setItem(LOGS_STORAGE_KEY, JSON.stringify(allLogs));
-            } catch (e) {
-                showToast('Penyimpanan lokal penuh.', 'error');
+        function saveLogsToStorage(options = {}) {
+            const silent = options.silent === true;
+            let saved = false;
+            // Simpan cache terbatas saja. Google Sheets tetap menjadi sumber data utama.
+            // Foto Base64 tidak pernah dimasukkan ke localStorage.
+            for (const limit of [300, 120, 40]) {
+                try {
+                    const compactLogs = allLogs.slice(0, limit).map(log => ({
+                        id: log.id || '', timestamp: log.timestamp || '', tanggal: log.tanggal || '',
+                        trainer: log.trainer || '', taskId: log.taskId || '', task: log.task || '',
+                        aktivitas: log.aktivitas || '', lokasi: log.lokasi || '', status: log.status || '',
+                        fotoLink: log.fotoLink || '',
+                        photos: Array.isArray(log.photos) ? log.photos.map(photo => ({
+                            name: photo.name || '', width: photo.width || 0, height: photo.height || 0,
+                            compressedSize: photo.compressedSize || 0,
+                            ...(photo.url ? { url: photo.url } : {})
+                        })) : []
+                    }));
+                    localStorage.setItem(LOGS_STORAGE_KEY, JSON.stringify(compactLogs));
+                    saved = true;
+                    break;
+                } catch (e) {
+                    console.warn(`Cache lokal gagal disimpan (${limit} baris):`, e);
+                }
+            }
+            if (!saved && !silent) {
+                showToast('Cache browser tidak tersedia. Data utama tetap tersimpan di Google Sheets.', 'error');
             }
             updateHeaderStats();
         }
@@ -2693,6 +2740,113 @@
                 if (e.target === this) closeModal(id);
             });
         });
+
+        // =========================================================
+        // WEEKLY TRAINER REVIEW — periode kerja Senin-Jumat sebelumnya
+        // =========================================================
+        let meetingSlides = [];
+        let meetingSlideIndex = 0;
+        let meetingAutoplayTimer = null;
+        let meetingPeriod = null;
+        let meetingTrainer = '';
+        let meetingPlanText = '';
+
+        function meetingEscape(value) { return escapeHtml(String(value ?? '')); }
+        function meetingWeeklyContext() {
+            // Mengambil minggu kerja yang sudah selesai sebelum tanggal acuan.
+            const anchor = parseLocalDate(selectedDate);
+            const mondayThisWeek = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate());
+            const day = mondayThisWeek.getDay();
+            mondayThisWeek.setDate(mondayThisWeek.getDate() - ((day + 6) % 7));
+            const monday = new Date(mondayThisWeek);
+            monday.setDate(monday.getDate() - 7);
+            const friday = new Date(monday);
+            friday.setDate(friday.getDate() + 4);
+            const isoStart = toIsoDate(monday), isoEnd = toIsoDate(friday);
+            const fmt = d => `${d.getDate()} ${INDO_MONTHS_SHORT[d.getMonth()]} ${d.getFullYear()}`;
+            return { start: isoStart, end: isoEnd, label: `${fmt(monday)} – ${fmt(friday)}`, meetingDate: formatHeaderDate(toIsoDate(anchor)) };
+        }
+        function startMeetingPresentation() {
+            if (!globalTrainerFilter || globalTrainerFilter === 'ALL') {
+                showToast('Pilih satu Trainer pada filter terlebih dahulu untuk memulai presentasi.', 'error');
+                return;
+            }
+            meetingTrainer = globalTrainerFilter;
+            meetingPeriod = meetingWeeklyContext();
+            const { start, end, label } = meetingPeriod;
+            const logs = allLogs.filter(l => {
+                const date = String(l.tanggal || '').slice(0, 10);
+                return date >= start && date <= end && (((l.trainer || '').trim() || 'Tanpa Nama') === meetingTrainer);
+            }).sort((a,b) => (a.tanggal || '').localeCompare(b.tanggal || ''));
+            if (!logs.length) showToast(`Belum ada aktivitas ${meetingTrainer} pada periode ${label}. Slide tetap dapat dibuka.`, 'error');
+
+            const days = new Set(logs.map(l => l.tanggal).filter(Boolean));
+            const stores = new Set(logs.map(l => (l.lokasi || 'Umum / HO').trim()).filter(Boolean));
+            const taskStats = TASKS.map(t => ({ ...t, count: logs.filter(l => l.taskId === t.id || l.task === t.fullName).length })).sort((a,b) => b.count-a.count);
+            const maxTask = Math.max(1, ...taskStats.map(t => t.count));
+            const storeStats = [...logs.reduce((m,l) => { const k=(l.lokasi||'Umum / HO').trim(); m.set(k,(m.get(k)||0)+1); return m; }, new Map()).entries()].sort((a,b)=>b[1]-a[1]).slice(0,8);
+            const recent = [...logs].sort((a,b)=>(b.tanggal||'').localeCompare(a.tanggal||'')).slice(0,6);
+            const followUps = logs.filter(l => /follow\s*up|progress/i.test(l.status || '')).slice(0,8);
+            const completed = logs.filter(l => /^done$/i.test(l.status || '')).length;
+            const statusCounts = ['Done','Progress','Follow Up'].map(status => ({status,count:logs.filter(l => (l.status||'').toLowerCase()===status.toLowerCase()).length}));
+            const photoLogs = logs.filter(l => l.fotoLink || (Array.isArray(l.photos) && l.photos.some(p => p.url)));
+            const topTask = taskStats[0];
+            meetingPlanText = window.prompt('Isi fokus / rencana kerja minggu berikutnya (opsional). Kosongkan jika belum ditentukan:', '') || '';
+            const kpi = (label,value) => `<div class="rounded-3xl bg-white/10 border border-white/15 p-5 sm:p-6"><p class="text-slate-300 text-sm">${label}</p><p class="text-4xl sm:text-5xl font-black mt-3">${value}</p></div>`;
+            const noData = '<p class="text-slate-400">Belum ada data pada periode ini.</p>';
+            meetingSlides = [
+                `<div class="max-w-5xl w-full text-center"><p class="text-blue-300 uppercase tracking-[.35em] text-sm mb-6">Weekly Trainer Review</p><h1 class="text-5xl sm:text-7xl font-black leading-tight">${meetingEscape(meetingTrainer)}</h1><p class="text-2xl sm:text-3xl text-slate-300 mt-5">${meetingEscape(label)}</p><div class="h-1.5 w-28 bg-gradient-to-r from-blue-500 to-red-500 rounded-full mx-auto mt-10"></div><p class="text-slate-400 mt-8">Dipresentasikan: ${meetingEscape(meetingPeriod.meetingDate)} · Daily Work Journal</p></div>`,
+                `<div class="max-w-5xl w-full"><p class="text-blue-300 uppercase tracking-widest text-sm mb-4">01 · Executive Summary</p><h2 class="text-4xl sm:text-5xl font-extrabold mb-8">Ikhtisar Mingguan</h2><div class="grid grid-cols-2 lg:grid-cols-4 gap-4">${kpi('Total Aktivitas',logs.length)}${kpi('Hari Aktif',days.size)}${kpi('Lokasi / Toko',stores.size)}${kpi('Rata-rata / Hari Aktif',days.size?(logs.length/days.size).toFixed(1):'0.0')}</div><p class="text-slate-300 mt-7">${logs.length ? `Task dengan aktivitas terbanyak: ${meetingEscape(topTask?.label || topTask?.fullName || '-')}. ${completed} dari ${logs.length} aktivitas berstatus Done.` : 'Belum ada aktivitas tercatat untuk Trainer dan periode ini.'}</p></div>`,
+                `<div class="max-w-5xl w-full"><p class="text-blue-300 uppercase tracking-widest text-sm mb-4">02 · Task Performance</p><h2 class="text-4xl sm:text-5xl font-extrabold mb-8">Distribusi Aktivitas</h2><div class="space-y-4">${taskStats.filter(t=>t.count>0).map(t=>`<div><div class="flex justify-between gap-4 mb-2"><span class="font-semibold">${meetingEscape(t.fullName)}</span><span class="font-mono text-slate-300">${t.count} · ${logs.length?Math.round(t.count/logs.length*100):0}%</span></div><div class="h-4 bg-white/10 rounded-full overflow-hidden"><div class="h-full rounded-full" style="width:${Math.max(2,t.count/maxTask*100)}%;background:${t.borderHex}"></div></div></div>`).join('') || noData}</div></div>`,
+                `<div class="max-w-5xl w-full"><p class="text-blue-300 uppercase tracking-widest text-sm mb-4">03 · Store Coverage</p><h2 class="text-4xl sm:text-5xl font-extrabold mb-8">Aktivitas per Lokasi</h2><div class="grid sm:grid-cols-2 gap-4">${storeStats.map(([name,count],i)=>`<div class="flex items-center justify-between gap-4 rounded-2xl bg-white/10 border border-white/10 p-5"><div class="flex items-center gap-4 min-w-0"><span class="text-2xl font-black text-blue-300">${i+1}</span><span class="font-semibold truncate">${meetingEscape(name)}</span></div><span class="text-2xl font-black">${count}</span></div>`).join('') || noData}</div></div>`,
+                `<div class="max-w-5xl w-full"><p class="text-blue-300 uppercase tracking-widest text-sm mb-4">04 · Activity Highlights</p><h2 class="text-4xl sm:text-5xl font-extrabold mb-7">Highlight Pekerjaan</h2><div class="space-y-3">${recent.map(l=>`<div class="rounded-2xl bg-white/10 border border-white/10 p-4"><div class="flex flex-wrap justify-between gap-2 text-sm text-blue-200"><b>${meetingEscape(formatHeaderDate(l.tanggal || ''))} · ${meetingEscape(l.task || 'Aktivitas')}</b><span>${meetingEscape(l.lokasi || 'Umum / HO')}</span></div><p class="mt-2 text-slate-100">${meetingEscape(l.aktivitas || '-')}</p>${l.fotoLink ? `<a class="inline-block mt-2 text-blue-300 underline text-sm" href="${meetingEscape(l.fotoLink)}" target="_blank" rel="noopener">Buka dokumentasi foto</a>` : ''}</div>`).join('') || noData}</div><p class="text-xs text-slate-400 mt-4">${photoLogs.length} aktivitas memiliki tautan / dokumentasi foto.</p></div>`,
+                `<div class="max-w-5xl w-full"><p class="text-blue-300 uppercase tracking-widest text-sm mb-4">05 · Kendala & Follow Up</p><h2 class="text-4xl sm:text-5xl font-extrabold mb-8">Pekerjaan yang Perlu Ditindaklanjuti</h2><div class="grid grid-cols-3 gap-3 mb-6">${statusCounts.map(x=>`<div class="rounded-2xl bg-white/10 border border-white/10 p-4"><p class="text-slate-300 text-sm">${x.status}</p><p class="text-3xl font-black mt-2">${x.count}</p></div>`).join('')}</div><div class="space-y-3">${followUps.map(l=>`<div class="rounded-2xl bg-amber-400/10 border border-amber-300/20 p-4"><div class="text-sm text-amber-200 font-semibold">${meetingEscape(l.tanggal)} · ${meetingEscape(l.task || 'Aktivitas')} · ${meetingEscape(l.status)}</div><p class="mt-2">${meetingEscape(l.aktivitas || '-')}</p></div>`).join('') || '<p class="text-slate-300">Tidak ada aktivitas berstatus Progress / Follow Up pada periode ini.</p>'}</div></div>`,
+                `<div class="max-w-5xl w-full"><p class="text-blue-300 uppercase tracking-widest text-sm mb-4">06 · Next Week Focus</p><h2 class="text-4xl sm:text-5xl font-extrabold mb-8">Komitmen & Rencana Minggu Berikutnya</h2><div class="rounded-3xl bg-white/10 border border-white/15 p-7 min-h-40"><p class="text-slate-300 text-sm mb-3">Fokus / rencana yang disampaikan Trainer</p><p class="text-xl sm:text-2xl leading-relaxed whitespace-pre-wrap">${meetingPlanText ? meetingEscape(meetingPlanText) : 'Belum diisi saat presentasi.'}</p></div><p class="text-slate-400 text-sm mt-5">Rencana ini merupakan input Trainer, bukan kesimpulan otomatis dari log aktivitas.</p></div>`,
+                `<div class="max-w-4xl w-full text-center"><p class="text-blue-300 uppercase tracking-[.35em] text-sm mb-6">Closing</p><h2 class="text-5xl sm:text-7xl font-black">Terima Kasih</h2><p class="text-2xl text-slate-300 mt-6">${meetingEscape(meetingTrainer)} · ${meetingEscape(label)}</p><p class="text-slate-400 mt-10">Weekly Trainer Review · Data khusus Trainer terpilih</p></div>`
+            ];
+            meetingSlideIndex = 0;
+            document.getElementById('meeting-scope-label').textContent = `${meetingTrainer} · ${label}`;
+            renderMeetingSlide();
+            document.getElementById('meeting-presentation').classList.remove('hidden');
+            document.body.style.overflow = 'hidden';
+            if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(()=>{});
+            document.addEventListener('keydown', meetingKeyHandler);
+        }
+        function renderMeetingSlide() {
+            const host=document.getElementById('meeting-slide-content');
+            host.innerHTML=meetingSlides[meetingSlideIndex] || '';
+            document.getElementById('meeting-slide-counter').textContent=`${meetingSlideIndex+1} / ${meetingSlides.length}`;
+            const progress=document.getElementById('meeting-progress');
+            if(progress) progress.style.width=`${((meetingSlideIndex+1)/meetingSlides.length)*100}%`;
+        }
+        function nextMeetingSlide() { if(!meetingSlides.length)return; meetingSlideIndex=Math.min(meetingSlides.length-1,meetingSlideIndex+1); renderMeetingSlide(); }
+        function previousMeetingSlide() { if(!meetingSlides.length)return; meetingSlideIndex=Math.max(0,meetingSlideIndex-1); renderMeetingSlide(); }
+        function toggleMeetingAutoplay() {
+            const btn=document.getElementById('meeting-autoplay-btn');
+            if(meetingAutoplayTimer){clearInterval(meetingAutoplayTimer);meetingAutoplayTimer=null;btn.textContent='▶ Auto';}
+            else { if(meetingSlideIndex>=meetingSlides.length-1) meetingSlideIndex=0; meetingAutoplayTimer=setInterval(()=>{ if(meetingSlideIndex>=meetingSlides.length-1){clearInterval(meetingAutoplayTimer);meetingAutoplayTimer=null;btn.textContent='▶ Auto';return;} nextMeetingSlide(); },20000);btn.textContent='Ⅱ Pause';}
+        }
+        function meetingKeyHandler(e) {
+            if(e.key==='Escape'){closeMeetingPresentation();}
+            else if(e.key==='ArrowRight'||e.key===' '){e.preventDefault();nextMeetingSlide();}
+            else if(e.key==='ArrowLeft'){e.preventDefault();previousMeetingSlide();}
+        }
+        function exportMeetingPDF() {
+            if (!meetingSlides.length) return;
+            const win = window.open('', '_blank');
+            if (!win) { showToast('Popup diblokir browser. Izinkan popup untuk export PDF.', 'error'); return; }
+            const pages = meetingSlides.map((html,i)=>`<section class="page"><div class="content">${html}</div><small>${i+1} / ${meetingSlides.length} · ${meetingEscape(meetingTrainer)} · ${meetingEscape(meetingPeriod.label)}</small></section>`).join('');
+            win.document.write(`<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Weekly Trainer Review - ${meetingEscape(meetingTrainer)}</title><script src="https://cdn.tailwindcss.com"><\/script><style>@page{size:landscape;margin:0}*{box-sizing:border-box}body{margin:0;background:#020617;color:white;font-family:Arial,sans-serif}.page{width:100vw;height:100vh;page-break-after:always;display:flex;align-items:center;justify-content:center;padding:6vw;position:relative;background:radial-gradient(circle at 15% 15%,#1e3a8a,transparent 45%),radial-gradient(circle at 85% 85%,#7f1d1d,transparent 45%),#020617}.content{width:100%;max-width:1200px}.page small{position:absolute;bottom:18px;right:28px;color:#cbd5e1}@media print{.page{width:100%;height:100vh}}</style></head><body>${pages}<script>window.onload=()=>setTimeout(()=>window.print(),500)<\/script></body></html>`);
+            win.document.close();
+        }
+        function closeMeetingPresentation() {
+            document.getElementById('meeting-presentation').classList.add('hidden');
+            document.body.style.overflow='';
+            if(meetingAutoplayTimer){clearInterval(meetingAutoplayTimer);meetingAutoplayTimer=null;}
+            const btn=document.getElementById('meeting-autoplay-btn'); if(btn)btn.textContent='▶ Auto';
+            document.removeEventListener('keydown',meetingKeyHandler);
+            if(document.fullscreenElement && document.exitFullscreen)document.exitFullscreen().catch(()=>{});
+        }
 
         window.addEventListener('DOMContentLoaded', () => {
             loadLocalLogsCache();
